@@ -1,0 +1,181 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { appBuildRequest } from "@shipmate/core";
+
+export const browserNavigate = "mcp__browser__browser_navigate";
+export const browserSnapshot = "mcp__browser__browser_snapshot";
+const browser = [
+  browserNavigate,
+  browserSnapshot,
+  "mcp__browser__browser_wait_for",
+  "mcp__browser__browser_click",
+];
+export const browserRequest =
+  /\b(?:playwright|browser|websites?|web ?pages?|rendered (?:page|site|content)|open (?:this |the )?link)\b|https?:\/\//i;
+
+/** A request projection, never a permission or registry change. */
+const groups: [RegExp, string][] = [
+  [
+    /\b(codebase|refactor|implement|shell|repo|git|tests?|compile|build|debug|script|python|typescript|javascript|terminal|file|directory|bash)\b/i,
+    "read write edit bash grep find ls",
+  ],
+  [
+    /\b(remember|memor(?:y|ies)|forget|recall|save this)\b/i,
+    "remember recall forget read_profiles",
+  ],
+  [
+    /\b(shopping|lists?|groceries|chores|to-?do|due)\b(?!\s+(?:mcp|models|agents|crew|tasks)\b)/i,
+    "show_lists read_list create_list add_to_list check_list_items remove_from_list due_soon",
+  ],
+  [/\b(weather|forecast|rain|snow)\b/i, "get_weather"],
+  [
+    /\b(theme|pet|picture|image|draw|paint|illustrate)\b/i,
+    "theme_build_guide list_themes save_theme use_theme pet_guide make_pet set_pet make_picture",
+  ],
+  [
+    /\b(agents?|crew|settings|models|equip)\b/i,
+    "list_crew list_models crew_settings edit_crew_member equip_crew_member recruit_crew_member approve_crew_member retire_crew_member",
+  ],
+  [/\b(delegate|tasks?|helper)\b/i, "list_crew delegate helper list_tasks check_task stop_task"],
+  [/\b(schedule|remind|watch)\b/i, "create_watch"],
+  [/\b(mcp|install|equip)\b/i, "list_mcp_catalog install_mcp_server equip_crew_member ask_captain"],
+  [/\bskills?\b/i, "create_skill"],
+  [/\bpublish\b/i, "publish_app"],
+  [/\b(household|people)\b/i, "list_people read_profiles update_person update_household"],
+];
+const reference = "search_documents read_document list_documents read_web_page search_web";
+const lookups = new Set([
+  ...reference.split(" "),
+  "read",
+  "grep",
+  "ls",
+  "find",
+  "recall",
+  "get_weather",
+  "server_status",
+  "server_research",
+  "expand_tools",
+]);
+export function toolsFor(request: string, research: boolean) {
+  const tools = new Set(["ask_person", "expand_tools"]);
+  // A URL path like /install or /git shouldn't change the set of tools.
+  const intent = request.replace(/https?:\/\/\S+/gi, " ");
+  // A named tool still has to be registered for this crew member.
+  for (const name of intent.match(/\bmcp__[\w-]+\b/g) ?? []) tools.add(name);
+  const building = appBuildRequest(intent);
+  if (browserRequest.test(request) && !building) {
+    for (const name of browser) tools.add(name);
+    if (/\bscreenshots?\b/i.test(intent)) tools.add("mcp__browser__browser_take_screenshot");
+    if (/\b(type|fill)\b/i.test(intent)) tools.add("mcp__browser__browser_type");
+    // "Wait for JavaScript" on a website shouldn't offer a coding environment.
+    if (!/\b(playwright|browser)\b/i.test(intent) || /\b(search|find|look up)\b/i.test(intent)) {
+      tools.add("search_web");
+      tools.add("read_web_page");
+    }
+    if (
+      !/\b(?:repo|git|refactor|implement|compile|build|debug|tests|install|configure|equip|delegate)\b/i.test(
+        intent,
+      )
+    )
+      return tools;
+  }
+  if (building)
+    for (const name of [
+      "read",
+      "write",
+      "edit",
+      "ls",
+      "find",
+      "grep",
+      "bash",
+      "publish_app",
+      ...reference.split(" "),
+    ])
+      tools.add(name);
+  for (const [matches, group] of groups) {
+    if (!matches.test(intent)) continue;
+    for (const name of group.split(" ")) tools.add(name);
+  }
+  if (research || tools.size === 2) for (const name of reference.split(" ")) tools.add(name);
+  return tools;
+}
+
+/** At most two identical reads, one if the first failed. Never retry a write,
+ * command, delegation or permission decision here. */
+export class LocalTools {
+  private expanded = false;
+  private readonly seen = new Map<string, number>();
+  private readonly pending = new Map<string, string>();
+  private readonly failed = new Set<string>();
+  private readonly selected: Set<string>;
+  private stalls = 0;
+  private reads = 0;
+  recovery = "";
+  constructor(
+    request: string,
+    research: boolean,
+    private readonly supported = true,
+  ) {
+    this.selected = toolsFor(request, research);
+  }
+  expand() {
+    this.expanded = true;
+  }
+  offerBrowser() {
+    for (const name of browser) this.selected.add(name);
+  }
+  visible(name: string) {
+    if (!this.supported || this.stalls >= 3 || this.reads >= 32) return false;
+    // hostTools registers server_ssh only when this agent has a current grant.
+    if (
+      ["server_status", "server_research", "server_ssh", "server_plan", "server_apply"].includes(
+        name,
+      )
+    )
+      return true;
+    if (name === "expand_tools") return !this.expanded;
+    return this.expanded || this.selected.has(name);
+  }
+  get stopped() {
+    return this.stalls >= 4 || this.reads >= 32 || !this.supported;
+  }
+  before(id: string, name: string, input: Record<string, unknown>) {
+    if (!this.supported || this.stalls >= 3 || this.reads >= 32) {
+      this.stalls++;
+      return {
+        block: true as const,
+        terminate: true,
+        reason: "No more tool calls this turn. Report what could not be confirmed.",
+      };
+    }
+    const read = lookups.has(name);
+    const args = Object.entries(input)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, typeof v === "string" ? v.trim() : v]);
+    const key = name + JSON.stringify(args);
+    const attempts = this.seen.get(key) ?? 0;
+    if (
+      (read && (attempts >= 2 || [...this.pending.values()].includes(key))) ||
+      this.failed.has(key)
+    ) {
+      this.stalls++;
+      this.recovery =
+        "Repeated call blocked. Use a different source, change the query or ask for missing details. Report any uncertainty.";
+      return { block: true as const, reason: this.recovery };
+    }
+    if (read) {
+      this.reads++;
+      this.seen.set(key, attempts + 1);
+    }
+    this.pending.set(id, key);
+  }
+  result(id: string, failed: boolean) {
+    const key = this.pending.get(id);
+    if (!key) return;
+    this.pending.delete(id);
+    if (failed) {
+      this.failed.add(key);
+      this.recovery =
+        "The tool call failed. Respect denials and user restrictions. For a lookup, try a different source or query. Do not repeat the call or claim success.";
+    } else this.recovery = "";
+  }
+}

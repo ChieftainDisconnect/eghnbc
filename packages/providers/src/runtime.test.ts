@@ -1,0 +1,322 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it } from "vitest";
+import { ProviderBinder, piProviderId, probeModels, probeServer } from "./runtime.js";
+
+async function runtime() {
+  const dir = mkdtempSync(join(tmpdir(), "prov-"));
+  return ModelRuntime.create({
+    authPath: join(dir, "auth.json"),
+    modelsPath: join(dir, "models.json"),
+    allowModelNetwork: false,
+  });
+}
+
+describe("ProviderBinder", () => {
+  it("registers self-hosted models and removes them again", async () => {
+    const rt = await runtime();
+    const binder = new ProviderBinder(rt);
+    const ollama = {
+      id: "1",
+      kind: "ollama",
+      label: "Ollama",
+      baseUrl: "http://ollama:11434/v1",
+      apiKey: null,
+      models: ["qwen3:32b"],
+      enabled: true,
+    };
+    await binder.sync([ollama]);
+    expect(rt.getModel("ollama", "qwen3:32b")?.baseUrl).toBe("http://ollama:11434/v1");
+    await binder.sync([{ ...ollama, enabled: false }]);
+    expect(rt.getModel("ollama", "qwen3:32b")).toBeUndefined();
+  });
+
+  it("tells pi each local model's context size: the owner's, the server's, or 32K", async () => {
+    const rt = await runtime();
+    const binder = new ProviderBinder(rt);
+    const local = {
+      id: "1",
+      kind: "openai-compatible",
+      label: "Local",
+      baseUrl: "http://lm:1234/v1",
+      apiKey: null,
+      models: ["strata", "small"],
+      enabled: true,
+      modelContexts: { strata: 524288 },
+    };
+    await binder.sync([local]);
+    expect(rt.getModel("local", "strata")?.contextWindow).toBe(524288);
+    // No separate output cap, including for contexts above 128K.
+    expect(rt.getModel("local", "strata")?.maxTokens).toBe(524288);
+    expect(rt.getModel("local", "small")?.contextWindow).toBe(32768);
+    expect(rt.getModel("local", "small")?.maxTokens).toBe(32768);
+    await binder.sync([{ ...local, contextWindow: 8192 }]);
+    expect(rt.getModel("local", "strata")?.contextWindow).toBe(8192);
+    expect(rt.getModel("local", "strata")?.maxTokens).toBe(8192);
+  });
+
+  it("uses the owner's longest reply, but never more than the context", async () => {
+    const rt = await runtime();
+    const binder = new ProviderBinder(rt);
+    const local = {
+      id: "1",
+      kind: "openai-compatible",
+      label: "Local",
+      baseUrl: "http://lm:1234/v1",
+      apiKey: null,
+      models: ["strata", "small"],
+      enabled: true,
+      modelContexts: { strata: 524288 },
+      maxOutput: 65536,
+    };
+    await binder.sync([local]);
+    expect(rt.getModel("local", "strata")?.maxTokens).toBe(65536);
+    expect(rt.getModel("local", "small")?.maxTokens).toBe(32768);
+    await binder.sync([{ ...local, maxOutput: null }]);
+    expect(rt.getModel("local", "strata")?.maxTokens).toBe(524288);
+  });
+
+  it("sets runtime keys for API-key kinds", async () => {
+    const rt = await runtime();
+    const binder = new ProviderBinder(rt);
+    const record = {
+      id: "2",
+      kind: "anthropic",
+      label: "Anthropic",
+      baseUrl: null,
+      apiKey: "sk-test",
+      models: [],
+      enabled: true,
+    };
+    await binder.sync([record]);
+    expect(rt.hasConfiguredAuth("anthropic")).toBe(true);
+    await binder.sync([]);
+    expect(rt.getProviderAuthStatus("anthropic").source).not.toBe("runtime");
+  });
+
+  it("names OpenAI-compatible providers after their label", () => {
+    expect(piProviderId({ kind: "openai-compatible", label: "LM Studio" })).toBe("lm-studio");
+    expect(piProviderId({ kind: "openai", label: "whatever" })).toBe("openai");
+  });
+});
+
+describe("ProviderBinder vision", () => {
+  it("gives a self-hosted model photos when the server or the owner says it sees them", async () => {
+    const rt = await runtime();
+    const binder = new ProviderBinder(rt);
+    const local = {
+      id: "1",
+      kind: "openai-compatible",
+      label: "Strata",
+      baseUrl: "http://strata:1234/v1",
+      apiKey: null,
+      models: ["eyes", "blind"],
+      enabled: true,
+      modelVision: { eyes: true },
+    };
+    const input = (id: string) => rt.getModels().find((m) => m.id === id)?.input;
+    await binder.sync([local]);
+    expect(input("eyes")).toEqual(["text", "image"]);
+    expect(input("blind")).toEqual(["text"]);
+    await binder.sync([{ ...local, vision: true }]);
+    expect(input("blind")).toEqual(["text", "image"]);
+    await binder.sync([{ ...local, vision: false }]);
+    expect(input("eyes")).toEqual(["text"]);
+  });
+});
+
+describe("probeModels", () => {
+  it("reads OpenAI-style and Ollama-style lists", async () => {
+    const fake = (async () =>
+      new Response(JSON.stringify({ data: [{ id: "b" }, { id: "a" }], models: [{ name: "a" }] }), {
+        status: 200,
+      })) as unknown as typeof fetch;
+    expect(await probeModels("http://x/v1/", null, fake)).toEqual(["a", "b"]);
+  });
+});
+
+describe("probeServer", () => {
+  const server =
+    (routes: Record<string, unknown>) =>
+    async (url: string | URL | Request): Promise<Response> => {
+      const body = routes[String(url)];
+      return body === undefined
+        ? new Response("not found", { status: 404 })
+        : new Response(JSON.stringify(body), { status: 200 });
+    };
+
+  it("reads context sizes from the model list", async () => {
+    const fake = server({
+      "http://x/v1/models": {
+        data: [
+          { id: "llama", meta: { n_ctx: 65536, n_ctx_train: 131072 } },
+          { id: "vllm", max_model_len: 524288 },
+          { id: "lms", loaded_context_length: 32768, max_context_length: 262144 },
+        ],
+      },
+    }) as unknown as typeof fetch;
+    expect(await probeServer("http://x/v1", null, fake)).toEqual({
+      models: ["llama", "lms", "vllm"],
+      contexts: { llama: 65536, vllm: 524288, lms: 32768 },
+      vision: {},
+    });
+  });
+
+  it("asks the server's own endpoints when the list says nothing", async () => {
+    const fake = server({
+      "http://x/v1/models": { data: [{ id: "strata" }, { id: "qwen3:4b" }, { id: "other" }] },
+      "http://x/api/v0/models": { data: [{ id: "strata", max_context_length: 524288 }] },
+      "http://x/api/ps": { models: [{ name: "qwen3:4b", context_length: 8192 }] },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, fake)).contexts).toEqual({
+      strata: 524288,
+      "qwen3:4b": 8192,
+    });
+  });
+
+  it("prefers llama.cpp's loaded size over the size the model was trained on", async () => {
+    const list = { data: [{ id: "m", meta: { n_ctx_train: 524288 } }] };
+    const loaded = server({
+      "http://x/v1/models": list,
+      "http://x/props": { default_generation_settings: { n_ctx: 32768 } },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, loaded)).contexts).toEqual({ m: 32768 });
+    const bare = server({ "http://x/v1/models": list }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, bare)).contexts).toEqual({ m: 524288 });
+  });
+
+  it("uses llama.cpp's server-wide size for models it does not list one for", async () => {
+    const fake = server({
+      "http://x/v1/models": { data: [{ id: "m" }] },
+      "http://x/props": { default_generation_settings: { n_ctx: 16384 } },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, fake)).contexts).toEqual({ m: 16384 });
+  });
+
+  it("finds which models can see photos", async () => {
+    const fake = server({
+      "http://x/v1/models": {
+        data: [
+          { id: "cpp-eyes", architecture: { input_modalities: ["text", "image"] } },
+          { id: "cpp-text", architecture: { input_modalities: ["text"] } },
+          { id: "strata" },
+          { id: "lms-text" },
+        ],
+      },
+      "http://x/api/v0/models": {
+        data: [
+          { id: "strata", type: "vlm" },
+          { id: "lms-text", type: "llm" },
+        ],
+      },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, fake)).vision).toEqual({
+      "cpp-eyes": true,
+      "cpp-text": false,
+      strata: true,
+      "lms-text": false,
+    });
+  });
+
+  it("asks Ollama about each model, and llama.cpp about its one model", async () => {
+    const ollama = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (String(url) === "http://o/v1/models") {
+        return new Response(JSON.stringify({ data: [{ id: "llava" }, { id: "qwen3" }] }));
+      }
+      if (String(url) === "http://o/api/show") {
+        const { model } = JSON.parse(String(init?.body));
+        const capabilities = model === "llava" ? ["completion", "vision"] : ["completion"];
+        return new Response(JSON.stringify({ capabilities }));
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://o/v1", null, ollama)).vision).toEqual({
+      llava: true,
+      qwen3: false,
+    });
+
+    const cpp = server({
+      "http://x/v1/models": { data: [{ id: "m" }] },
+      "http://x/props": { modalities: { vision: true } },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, cpp)).vision).toEqual({ m: true });
+  });
+
+  it("says nothing when the server doesn't", async () => {
+    const fake = server({
+      "http://x/v1/models": { data: [{ id: "m" }] },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, fake)).vision).toEqual({});
+  });
+
+  it("uses llama.cpp's active template despite a duplicate completion-only model entry", async () => {
+    const model = {
+      id: "q",
+      owned_by: "llamacpp",
+      meta: { n_ctx: 16384 },
+      architecture: { input_modalities: ["text"] },
+    };
+    const listing = { data: [model], models: [{ name: "q", capabilities: ["completion"] }] };
+    const probe = (props?: object) =>
+      probeServer(
+        "http://x/v1",
+        null,
+        server({
+          "http://x/v1/models": listing,
+          "http://x/props": props,
+        }) as typeof fetch,
+      );
+    expect(
+      (await probe({ chat_template_caps: { supports_tools: true, supports_tool_calls: true } }))
+        .capabilities,
+    ).toEqual({ q: { tools: true } });
+    expect(
+      (await probe({ chat_template_caps: { supports_tools: true, supports_tool_calls: false } }))
+        .capabilities,
+    ).toEqual({ q: { tools: false } });
+    expect((await probe({ total_slots: 1 })).capabilities).toEqual({ q: { slots: 1 } });
+    expect((await probe({ total_slots: 4 })).capabilities).toEqual({ q: { slots: 4 } });
+    expect((await probe({ total_slots: -1 })).capabilities).toBeUndefined();
+    expect((await probe()).capabilities).toBeUndefined();
+  });
+
+  it("keeps explicit per-model limits and never applies one server template across models", async () => {
+    const probe = (data: unknown[]) =>
+      probeServer(
+        "http://x/v1",
+        null,
+        server({
+          "http://x/v1/models": { data, models: [{ name: "q", capabilities: ["completion"] }] },
+          "http://x/props": { chat_template_caps: { supports_tools: true } },
+        }) as typeof fetch,
+      );
+    expect(
+      (await probe([{ id: "q", supports_tools: false, supports_reasoning: true }])).capabilities,
+    ).toEqual({ q: { tools: false, thinking: true } });
+    expect((await probe([{ id: "q", supports_tools: true }])).capabilities).toEqual({
+      q: { tools: true },
+    });
+    expect((await probe([{ id: "q" }, { id: "other" }])).capabilities).toEqual({
+      q: { tools: false },
+    });
+  });
+
+  it("recognizes explicit thinking and tool support without guessing from names", async () => {
+    const fake = server({
+      "http://x/v1/models": {
+        data: [
+          { id: "one", capabilities: ["completion", "thinking", "tools"] },
+          { id: "two", capabilities: ["completion"] },
+          { id: "think-vision-tools", context_length: 4096 },
+        ],
+      },
+    }) as unknown as typeof fetch;
+    expect((await probeServer("http://x/v1", null, fake)).capabilities).toEqual({
+      one: { thinking: true, tools: true },
+      two: { tools: false },
+    });
+  });
+});

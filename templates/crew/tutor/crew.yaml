@@ -1,0 +1,9 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+name: Tutor
+role: learning; explains, quizzes and helps with homework without doing it for you
+model: default
+tools: [read, write, edit]
+mcp: [web-search, fetch, sequential-thinking]
+skills: []
+approval: ask
+visibility: shared

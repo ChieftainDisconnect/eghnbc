@@ -1,0 +1,64 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Shipmate for TrueNAS SCALE (Apps → Discover Apps → Custom App → Install via YAML).
+# Shipmate is licensed under the Apache License, Version 2.0 (Apache-2.0).
+#
+# Before installing, create two datasets (e.g. tank/apps/shipmate/data and
+# tank/apps/shipmate/db) and change the host paths and passwords below.
+services:
+  shipmate:
+    image: ghcr.io/addison16/shipmate:latest
+    ports:
+      - "3000:3000"
+    environment:
+      # The address people open (https://... behind a reverse proxy).
+      SHIPMATE_URL: http://truenas.local:3000
+      DATABASE_URL: postgres://shipmate:CHANGE_ME@db:5432/shipmate
+      # Leave empty to generate once into /data/.secret. If set, keep it forever.
+      SHIPMATE_SECRET: ""
+      # Host path of the data dataset, so Shipyard sandboxes bind the right folder.
+      SHIPMATE_HOST_DATA_DIR: /mnt/tank/apps/shipmate/data
+      # Optional: where backups are written (default /data/backups).
+      # SHIPMATE_BACKUP_DIR: /backups
+      # Optional, instead of the Docker socket: a Docker or Podman host elsewhere, with TLS
+      # client certificates in the data dataset (ca.pem, cert.pem, key.pem). The owner can
+      # also set this in Settings → Shipyard sandbox. See docs/shipyard.md.
+      # DOCKER_HOST: tcp://sandbox-host.lan:2376
+      # DOCKER_TLS_VERIFY: "1"
+      # DOCKER_CERT_PATH: /data/sandbox-certs
+      # SHIPMATE_SANDBOX_WORKSPACES: /mnt/shipmate/workspaces
+      # Optional: local models. Uncomment the ollama service below; this is its address.
+      SHIPMATE_OLLAMA_URL: http://ollama:11434
+    volumes:
+      - /mnt/tank/apps/shipmate/data:/data
+      # Optional: sandboxes for the Shipyard. Remove to keep the Shipyard off, or to use a
+      # remote sandbox host (DOCKER_HOST above) instead.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Optional: backups on another dataset (pair with SHIPMATE_BACKUP_DIR above).
+      # - /mnt/tank/backups/shipmate:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional: local models with no API key. Uncomment, create a dataset for the models
+  # (they are large), then pick a model in Shipmate under Providers → Local model.
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   volumes:
+  #     - /mnt/tank/apps/shipmate/ollama:/root/.ollama
+  #   restart: unless-stopped
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: shipmate
+      POSTGRES_PASSWORD: CHANGE_ME
+      POSTGRES_DB: shipmate
+    volumes:
+      - /mnt/tank/apps/shipmate/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shipmate -d shipmate"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
